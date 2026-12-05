@@ -8,7 +8,9 @@ import (
 
 const (
 	pluginID      = "codex-provider-fast"
-	pluginVersion = "0.2.4"
+	pluginVersion = "0.2.5"
+	bridgeHeader  = "X-CPA-Codex-Dynamic-Tier"
+	bridgeMarker  = "ultrafast-v1"
 )
 
 // The host creates RequestID after routing. The before/after hooks use that
@@ -62,6 +64,9 @@ func registration() any {
 func dispatch(method string, raw []byte) ([]byte, error) {
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
+		if configure(raw) != nil {
+			return rpcFailure()
+		}
 		return rpcResult(registration())
 	case "management.register":
 		return rpcResult(managementRegistration())
@@ -109,6 +114,7 @@ type routeRequest struct {
 type interceptRequest struct {
 	RequestID, RequestedModel, Model, SourceFormat, ToFormat string
 	Body                                                     []byte
+	Headers                                                  map[string][]string
 	Metadata                                                 map[string]any
 }
 
@@ -148,7 +154,19 @@ func unavailable() map[string]any {
 	}
 }
 
-func before(req interceptRequest, models func() ([]byte, error)) map[string]any {
+func clearBridgeHeader(req interceptRequest, result map[string]any) map[string]any {
+	for name := range req.Headers {
+		if strings.EqualFold(name, bridgeHeader) {
+			result["ClearHeaders"] = []string{bridgeHeader}
+			break
+		}
+	}
+	return result
+}
+
+func before(req interceptRequest, models func() ([]byte, error)) (result map[string]any) {
+	// Never trust a client marker, including on ordinary or explicit requests.
+	defer func() { result = clearBridgeHeader(req, result) }()
 	if !supported(req.SourceFormat, req.Metadata) {
 		return map[string]any{}
 	}
@@ -166,10 +184,10 @@ func before(req interceptRequest, models func() ([]byte, error)) map[string]any 
 		// Never send the already-normalized request without its selected tier.
 		return unavailable()
 	}
-	if tier == "ultrafast" && req.SourceFormat == "claude" {
+	if tier == "ultrafast" && req.SourceFormat == "claude" && !finalizerBridge.Load() {
 		return map[string]any{
 			"Terminate": true, "StatusCode": 400,
-			"ResponseBody": []byte(`{"error":{"message":"dynamic ultrafast is not supported for Claude Messages by this CPA version; use Responses or Chat Completions","type":"invalid_request_error","code":"ultrafast_protocol_unsupported"}}`),
+			"ResponseBody": []byte(`{"error":{"message":"Codex dynamic ultrafast compatibility bridge is not enabled","type":"invalid_request_error","code":"ultrafast_bridge_disabled"}}`),
 		}
 	}
 	if req.RequestID == "" {
@@ -191,7 +209,8 @@ func before(req interceptRequest, models func() ([]byte, error)) map[string]any 
 	return map[string]any{}
 }
 
-func after(req interceptRequest) map[string]any {
+func after(req interceptRequest) (result map[string]any) {
+	defer func() { result = clearBridgeHeader(req, result) }()
 	pending.Lock()
 	item, ok := pending.requests[req.RequestID]
 	pending.Unlock()
@@ -223,7 +242,16 @@ func after(req interceptRequest) map[string]any {
 	if err != nil {
 		return unavailable()
 	}
-	return map[string]any{"Body": updated}
+	result = map[string]any{"Body": updated}
+	if item.tier == "ultrafast" && item.format == "claude" {
+		if !finalizerBridge.Load() {
+			return unavailable()
+		}
+		// The final payload rule restores this tier after built-in translation.
+		// Only the host RequestID/pending decision can create this marker.
+		result["Headers"] = map[string][]string{bridgeHeader: {bridgeMarker}}
+	}
+	return result
 }
 
 func forget(id string) {

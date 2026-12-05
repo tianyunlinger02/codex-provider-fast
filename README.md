@@ -18,7 +18,7 @@ Ultrafast 支持 Responses、Chat Completions 及其流式请求、compact 和�
 ```sh
 CGO_ENABLED=1 go test -race ./...
 go vet ./...
-CGO_ENABLED=1 go build -buildmode=c-shared -o codex-provider-fast-v0.2.4.so .
+CGO_ENABLED=1 go build -buildmode=c-shared -o codex-provider-fast-v0.2.5.so .
 ```
 
 将编译产物放入 CPA 配置的插件目录对应系统和架构的子目录，在 `plugins.configs` 中启用 ID `codex-provider-fast`。CPA 的插件配置热加载不要求重启 CPA；启用后应通过 CPA 管理接口检查插件已注册且有效启用，并发送测试请求。修改既有配置前请先核实目录和其他插件，不要将带真实密钥的配置文件提交到 Git。
@@ -32,6 +32,35 @@ plugins:
 ```
 
 此片段仅供说明，不要用它覆盖整个现有配置文件。未来升级 CPA 后应重新测试插件 ABI、模型映射与实际出站的 `service_tier`，不保证任意版本的插件接口兼容。
+
+## 最终档位兼容桥接
+
+对经过 CPA 8.0.76 源格式转换后会丢失 Ultrafast 的 Codex 调用入口，0.2.5 提供默认关闭的最终档位桥接。必须成套安装下面的最终 payload 规则，验证后才将本插件配置 `ultrafast_finalizer_bridge` 设为 `true`；仅安装新版 `.so` 不会自动解除保护。
+
+```yaml
+requests:
+  payload:
+    override:
+      - models:
+          - name: "*-ultrafast"
+            protocol: "codex"
+            from-protocol: "claude"
+            headers:
+              X-CPA-Codex-Dynamic-Tier: "ultrafast-v1"
+        params:
+          service_tier: "ultrafast"
+plugins:
+  configs:
+    codex-provider-fast:
+      enabled: true
+      ultrafast_finalizer_bridge: true
+```
+
+这是局部配置示意，不可覆盖整份配置或原有 override 列表。先检查后续 `override-raw`、`replace`、`filter` 是否有冲突，再追加此条；不要使用没有 marker 限定的裸通配规则。
+
+`X-CPA-Codex-Dynamic-Tier` 是插件保留的非敏感 header。客户端同名输入会被清除；只有宿主 RequestID 对应的动态命中校验通过后，插件才生成标记供最终规则使用。它不用于身份认证，不包含凭据、账号或请求内容；不能保证所有传输路径都不转发该标记。显式完整名称和普通请求不生成标记。
+
+桥接开关表示安装流程已确认配套规则，不是插件实时检测规则的能力。日后单独删除或覆盖规则仍可能丢失档位。回滚应先恢复旧插件或关闭桥接保护，再移除本次新增规则，不要先删规则而保持桥接开启。
 
 ## 管理面板
 
